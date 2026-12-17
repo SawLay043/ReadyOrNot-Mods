@@ -948,7 +948,86 @@ local function make_cover_point(door, refZ)
     return { X = door.loc.X, Y = door.loc.Y, Z = refZ + CONFIG.aim_height_offset }
 end
 
-local function issue_hold_for_element(widget, team, officers, entered_count, nearby_doors, trigger_officer, now, trigger_mode)
+local function min_dist_to_door(sub_officers, door)
+    local best = math.huge
+    for _, off in ipairs(sub_officers) do
+        local d = dist2d(off.loc, door.loc)
+        if d < best then best = d end
+    end
+    return best
+end
+
+local function compute_long_security_point(long_officers, door1, entry_dir)
+    local cx, cy, cz = 0.0, 0.0, 0.0
+    local mvx, mvy, mv_count = 0.0, 0.0, 0
+    local fwx, fwy, fw_count = 0.0, 0.0, 0
+
+    for _, off in ipairs(long_officers) do
+        cx = cx + off.loc.X
+        cy = cy + off.loc.Y
+        cz = cz + off.loc.Z
+
+        local speed2d = math.sqrt(off.vel.X * off.vel.X + off.vel.Y * off.vel.Y)
+        if speed2d >= 20.0 then
+            mvx = mvx + (off.vel.X / speed2d)
+            mvy = mvy + (off.vel.Y / speed2d)
+            mv_count = mv_count + 1
+        end
+
+        local flen = math.sqrt(off.fwd.X * off.fwd.X + off.fwd.Y * off.fwd.Y)
+        if flen > 0.01 then
+            fwx = fwx + (off.fwd.X / flen)
+            fwy = fwy + (off.fwd.Y / flen)
+            fw_count = fw_count + 1
+        end
+    end
+
+    local n = #long_officers
+    cx, cy, cz = cx / n, cy / n, cz / n
+
+    local fx, fy = nil, nil
+    if mv_count > 0 then
+        local len = math.sqrt(mvx * mvx + mvy * mvy)
+        if len >= 0.05 then fx, fy = mvx / len, mvy / len end
+    end
+    if not fx and fw_count > 0 then
+        local len = math.sqrt(fwx * fwx + fwy * fwy)
+        if len >= 0.05 then fx, fy = fwx / len, fwy / len end
+    end
+    if not fx and entry_dir then
+        fx, fy = entry_dir.X, entry_dir.Y
+    end
+    if not fx then
+        local adx, ady = cx - door1.loc.X, cy - door1.loc.Y
+        local alen = math.sqrt(adx * adx + ady * ady)
+        if alen >= 1.0 then
+            fx, fy = adx / alen, ady / alen
+        else
+            fx, fy = 1.0, 0.0
+        end
+    end
+
+    -- Safety check: if forward vector points straight at door1 (within ~25 deg, cos=0.9063)
+    -- and entry_dir is available and diverges, prefer entry_dir so long_team holds down
+    -- the hallway/room rather than stacking on door1.
+    local tdx, tdy = door1.loc.X - cx, door1.loc.Y - cy
+    local tlen = math.sqrt(tdx * tdx + tdy * tdy)
+    if tlen >= 1.0 and entry_dir then
+        local ntdx, ntdy = tdx / tlen, tdy / tlen
+        if dot2d(fx, fy, ntdx, ntdy) > 0.9063
+            and dot2d(entry_dir.X, entry_dir.Y, ntdx, ntdy) <= 0.9063 then
+            fx, fy = entry_dir.X, entry_dir.Y
+        end
+    end
+
+    return {
+        X = cx + fx * 500.0,
+        Y = cy + fy * 500.0,
+        Z = cz + CONFIG.aim_height_offset,
+    }
+end
+
+local function issue_hold_for_element(widget, team, officers, entered_count, nearby_doors, trigger_officer, now, trigger_mode, entry_dir)
     if not SWU.available() then return false end
     if #nearby_doors == 0 or #officers == 0 then return false end
 
@@ -956,10 +1035,111 @@ local function issue_hold_for_element(widget, team, officers, entered_count, nea
     local any_ok = false
     local mode_tag = tostring(trigger_mode or "direct")
 
-    -- ALWAYS issue a full team-wide cover order first so SWATUnleashed reliably
-    -- cancels TeamBreachAndClearActivity and transitions the whole clearing element
-    -- into TeamCoverAreaActivity (individual-only cover does not cancel a team clear).
-    if #nearby_doors == 1 or #officers == 1 then
+    -- Partition Gold into Red and Blue sub-elements for Split-Sector Security
+    local red_officers, blue_officers = {}, {}
+    if team == "gold" then
+        for _, off in ipairs(officers) do
+            if off.team == "red" then red_officers[#red_officers + 1] = off
+            elseif off.team == "blue" then blue_officers[#blue_officers + 1] = off end
+        end
+    end
+    local has_both_subteams = (team == "gold" and #red_officers > 0 and #blue_officers > 0)
+
+    if has_both_subteams and #nearby_doors == 1 then
+        -- Split-Sector Security (1 open door, Gold with both Red & Blue):
+        -- Closer sub-element covers door1 via team-level cover; other sub-element holds
+        -- long/forward security 500 cm ahead via team-level cover.
+        local d_red = min_dist_to_door(red_officers, nearby_doors[1])
+        local d_blue = min_dist_to_door(blue_officers, nearby_doors[1])
+        local door_team, long_team, long_officers
+        if d_red < d_blue or (d_red == d_blue and trigger_officer.team == "red") then
+            door_team, long_team, long_officers = "red", "blue", blue_officers
+        else
+            door_team, long_team, long_officers = "blue", "red", red_officers
+        end
+
+        local door1_pt = make_cover_point(nearby_doors[1], refZ)
+        local long_pt = compute_long_security_point(long_officers, nearby_doors[1], entry_dir)
+
+        local ok_door, st_door = SWU.issue("cover", {
+            widget = widget,
+            team   = door_team,
+            mode   = "temporary",
+            point  = door1_pt,
+        })
+        local ok_long, st_long = SWU.issue("cover", {
+            widget = widget,
+            team   = long_team,
+            mode   = "temporary",
+            point  = long_pt,
+        })
+        any_ok = (ok_door == true) or (ok_long == true)
+        log(string.format("HOLD-SPLIT-SECTOR team=gold mode=%s door_team=%s(ok=%s,%s) long_team=%s(ok=%s,%s) entered=%d/%d door=%s",
+            mode_tag, door_team, tostring(ok_door), tostring(st_door),
+            long_team, tostring(ok_long), tostring(st_long),
+            entered_count or 0, #officers, nearby_doors[1].name))
+    elseif has_both_subteams and #nearby_doors >= 2 then
+        -- Split-Sector Security (2+ open doors, Gold with both Red & Blue):
+        -- Assign closer sub-element to door1 and other sub-element to door2 via team-level cover.
+        local d_red = min_dist_to_door(red_officers, nearby_doors[1])
+        local d_blue = min_dist_to_door(blue_officers, nearby_doors[1])
+        local door1_team, door2_team
+        if d_red < d_blue or (d_red == d_blue and trigger_officer.team == "red") then
+            door1_team, door2_team = "red", "blue"
+        else
+            door1_team, door2_team = "blue", "red"
+        end
+
+        local pt1 = make_cover_point(nearby_doors[1], refZ)
+        local pt2 = make_cover_point(nearby_doors[2], refZ)
+        local ok_d1, st_d1 = SWU.issue("cover", {
+            widget = widget,
+            team   = door1_team,
+            mode   = "temporary",
+            point  = pt1,
+        })
+        local ok_d2, st_d2 = SWU.issue("cover", {
+            widget = widget,
+            team   = door2_team,
+            mode   = "temporary",
+            point  = pt2,
+        })
+        any_ok = (ok_d1 == true) or (ok_d2 == true)
+
+        -- If 3+ doors and 3+ officers, split 1 officer from a sub-element with >=2 officers to door3
+        if #nearby_doors >= 3 and #officers >= 3 then
+            local best_off, best_d = nil, math.huge
+            for _, off in ipairs(officers) do
+                local sub_count = (off.team == "red") and #red_officers or #blue_officers
+                if sub_count >= 2 and valid(off.pawn) then
+                    local d = dist2d(off.loc, nearby_doors[3].loc)
+                    if d < best_d then
+                        best_d = d
+                        best_off = off
+                    end
+                end
+            end
+            if best_off then
+                local pt3 = make_cover_point(nearby_doors[3], refZ)
+                local ok_d3, st_d3 = SWU.issue("cover", {
+                    widget  = widget,
+                    team    = best_off.team,
+                    officer = best_off.pawn,
+                    mode    = "temporary",
+                    point   = pt3,
+                })
+                if ok_d3 then any_ok = true end
+                log(string.format("HOLD-SPLIT team=gold door#3 sub=%s ok=%s status=%s",
+                    tostring(best_off.team), tostring(ok_d3), tostring(st_d3)))
+            end
+        end
+
+        log(string.format("HOLD-SPLIT-DOORS team=gold mode=%s doors=%d entered=%d/%d door1_team=%s(ok=%s,%s) door2_team=%s(ok=%s,%s)",
+            mode_tag, #nearby_doors, entered_count or 0, #officers,
+            door1_team, tostring(ok_d1), tostring(st_d1),
+            door2_team, tostring(ok_d2), tostring(st_d2)))
+    elseif #nearby_doors == 1 or #officers == 1 then
+        -- Single sub-element (Red/Blue, or Gold with only one sub-element alive) on 1 door
         local pt1 = make_cover_point(nearby_doors[1], refZ)
         local ok, status = SWU.issue("cover", {
             widget = widget,
@@ -971,7 +1151,7 @@ local function issue_hold_for_element(widget, team, officers, entered_count, nea
         log(string.format("HOLD team=%s mode=%s doors=1 entered=%d/%d ok=%s status=%s door=%s",
             team, mode_tag, entered_count or 0, #officers, tostring(ok), tostring(status), nearby_doors[1].name))
     else
-        -- Multi-door / parallel-door hallway:
+        -- Single sub-element on 2+ open doors:
         -- 1) Issue full team-wide cover on Door 2 FIRST so EVERY officer in the element
         --    immediately stops clearing and enters TeamCoverAreaActivity.
         local pt2 = make_cover_point(nearby_doors[2], refZ)
@@ -1014,8 +1194,7 @@ local function issue_hold_for_element(widget, team, officers, entered_count, nea
             if ok_off1 then any_ok = true end
         end
 
-        -- 3) If 3+ doors and 3+ officers (e.g., Gold clear), cover extra doors while
-        --    keeping at least 1 officer on Door 2.
+        -- 3) If 3+ doors and 3+ officers, cover extra doors while keeping at least 1 on Door 2.
         local unassigned_count = #officers - (idx1 and 1 or 0)
         for d_idx = 3, #nearby_doors do
             if unassigned_count <= 1 then break end
@@ -1412,7 +1591,7 @@ local function tick()
                     sorted_doors[i] = nearby[i].door
                 end
 
-                issue_hold_for_element(ctx.widget, team, officers, entered_count, sorted_doors, trigger_officer, now, trigger_mode)
+                issue_hold_for_element(ctx.widget, team, officers, entered_count, sorted_doors, trigger_officer, now, trigger_mode, session.entry_dir)
             end
         end
     end
