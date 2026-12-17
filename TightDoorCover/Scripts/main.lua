@@ -23,8 +23,8 @@ local CONFIG = {
     fallback_max_dist = 600.0, -- Max 2D distance (cm) for open-doorway look fallback
     fallback_min_dot  = 0.70,  -- Min 2D look-alignment dot product (~45 deg) for fallback
     same_floor_dz     = 180.0, -- Max vertical delta (cm) for same-floor doorway scan
-    shift_guard_sec   = 0.20,  -- Prevent plain F7 from overriding Shift+F7
-    plain_delay_ms    = 35,    -- Short delay on plain F7 so Shift+F7 wins cleanly
+    shift_guard_sec   = 0.20,  -- Prevent plain F8 from overriding Shift+F8
+    plain_delay_ms    = 35,    -- Short delay on plain F8 so Shift+F8 wins cleanly
 }
 
 -- ============================================================================
@@ -453,8 +453,8 @@ local function on_load_map()
 end
 
 RegisterLoadMapPostHook(on_load_map)
-RegisterKeyBind(Key.F7, { ModifierKey.SHIFT }, on_key_persistent)
-RegisterKeyBind(Key.F7, on_key_temp)
+RegisterKeyBind(Key.F8, { ModifierKey.SHIFT }, on_key_persistent)
+RegisterKeyBind(Key.F8, on_key_temp)
 RegisterConsoleCommandHandler("tdc.cover", on_console_cover)
 
-log("loaded; hotkeys: F7 (temporary cover), Shift+F7 (persistent cover); console: tdc.cover [temporary|persistent]")
+log("loaded; hotkeys: F8 (temporary cover), Shift+F8 (persistent cover); console: tdc.cover [temporary|persistent]")

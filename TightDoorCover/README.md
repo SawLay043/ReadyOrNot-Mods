@@ -13,10 +13,10 @@ A UE4SS Lua mod for **Ready or Not 1.6** + **SWAT Unleashed 0.9.9.1** that adds 
 - **SWAT Unleashed** 0.9.9.1 (`RonCommandNative` + `RonAIHooks`)
 
 ## Controls
-- **`F7`** — Issue **Temporary Cover** (`mode = "temporary"`) through the doorway you are looking at.
-- **`Shift + F7`** — Issue **Persistent Cover** (`mode = "persistent"`) through the doorway you are looking at.
+- **`F8`** — Issue **Temporary Cover** (`mode = "temporary"`) through the doorway you are looking at.
+- **`Shift + F8`** — Issue **Persistent Cover** (`mode = "persistent"`) through the doorway you are looking at.
 - **Console command**: `tdc.cover [temporary|persistent]` (defaults to `temporary`).
-- **Changing the hotkey**: Edit `Key.F7` near the bottom of `Scripts\main.lua` (`RegisterKeyBind(Key.F7, ...)`).
+- **Changing the hotkey**: Edit `Key.F8` near the bottom of `Scripts\main.lua` (`RegisterKeyBind(Key.F8, ...)`).
 
 ## Installation
 1. Copy the entire `TightDoorCover` folder into your game's UE4SS `Mods` directory:
