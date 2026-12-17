@@ -948,108 +948,36 @@ local function make_cover_point(door, refZ)
     return { X = door.loc.X, Y = door.loc.Y, Z = refZ + CONFIG.aim_height_offset }
 end
 
-local function issue_hold_for_element(widget, team, all_officers, entered_officers, nearby_doors, trigger_officer, now, trigger_mode)
+local function issue_hold_for_element(widget, team, officers, entered_count, nearby_doors, trigger_officer, now, trigger_mode)
     if not SWU.available() then return false end
-    if #nearby_doors == 0 or #entered_officers == 0 then return false end
+    if #nearby_doors == 0 or #officers == 0 then return false end
 
     local refZ = trigger_officer.loc.Z
     local any_ok = false
-    local entered_count = #entered_officers
-    local total_count = #all_officers
     local mode_tag = tostring(trigger_mode or "direct")
 
-    -- Determine whether to issue a team-wide cover or entered-only cover:
-    -- If all clearing officers have entered, issue team cover to `team`.
-    -- If only a subset entered on Gold (e.g. 2 inside, 2 parked at doorframe),
-    -- issue team cover to the entered sub-element (if pure red or pure blue) OR
-    -- individual officer covers ONLY to the entered officers so outside teammates stay free.
-    local use_team_order = (entered_count >= total_count)
-    local target_team = team
-    local target_officers = all_officers
-
-    if not use_team_order then
-        target_officers = entered_officers
-        if team == "gold" then
-            local all_red, all_blue = 0, 0
-            local ent_red, ent_blue = 0, 0
-            for _, o in ipairs(all_officers) do
-                if o.team == "red" then all_red = all_red + 1
-                elseif o.team == "blue" then all_blue = all_blue + 1 end
-            end
-            for _, o in ipairs(entered_officers) do
-                if o.team == "red" then ent_red = ent_red + 1
-                elseif o.team == "blue" then ent_blue = ent_blue + 1 end
-            end
-            if all_red > 0 and ent_red == all_red and ent_blue == 0 then
-                use_team_order = true
-                target_team = "red"
-            elseif all_blue > 0 and ent_blue == all_blue and ent_red == 0 then
-                use_team_order = true
-                target_team = "blue"
-            end
-        end
-    end
-
-    if not use_team_order then
-        -- Partial/mixed entry: issue individual covers ONLY to the officers who actually entered
-        local assigned = {}
-        local function pick_closest_entered(door)
-            local best_idx, best_d = nil, math.huge
-            for i, off in ipairs(target_officers) do
-                if not assigned[i] and valid(off.pawn) then
-                    local d = dist2d(off.loc, door.loc)
-                    if d < best_d then
-                        best_d = d
-                        best_idx = i
-                    end
-                end
-            end
-            return best_idx
-        end
-
-        local ok_count = 0
-        for i = 1, #target_officers do
-            local door_idx = ((i - 1) % #nearby_doors) + 1
-            local door = nearby_doors[door_idx]
-            local off_idx = pick_closest_entered(door)
-            if not off_idx then break end
-            assigned[off_idx] = true
-            local off = target_officers[off_idx]
-            local pt = make_cover_point(door, refZ)
-            local ok_i = SWU.issue("cover", {
-                widget  = widget,
-                team    = off.team or team,
-                officer = off.pawn,
-                mode    = "temporary",
-                point   = pt,
-            })
-            if ok_i then
-                any_ok = true
-                ok_count = ok_count + 1
-            end
-        end
-        log(string.format("HOLD-ENTERED team=%s mode=%s doors=%d entered=%d/%d issued=%d",
-            team, mode_tag, #nearby_doors, entered_count, total_count, ok_count))
-    elseif #nearby_doors == 1 or #target_officers == 1 then
-        -- Single open door (or solo living officer): hold the entered element on Door 1.
+    -- ALWAYS issue a full team-wide cover order first so SWATUnleashed reliably
+    -- cancels TeamBreachAndClearActivity and transitions the whole clearing element
+    -- into TeamCoverAreaActivity (individual-only cover does not cancel a team clear).
+    if #nearby_doors == 1 or #officers == 1 then
         local pt1 = make_cover_point(nearby_doors[1], refZ)
         local ok, status = SWU.issue("cover", {
             widget = widget,
-            team   = target_team,
+            team   = team,
             mode   = "temporary",
             point  = pt1,
         })
         any_ok = ok
-        log(string.format("HOLD team=%s(target=%s) mode=%s doors=1 entered=%d/%d ok=%s status=%s door=%s",
-            team, target_team, mode_tag, entered_count, total_count, tostring(ok), tostring(status), nearby_doors[1].name))
+        log(string.format("HOLD team=%s mode=%s doors=1 entered=%d/%d ok=%s status=%s door=%s",
+            team, mode_tag, entered_count or 0, #officers, tostring(ok), tostring(status), nearby_doors[1].name))
     else
         -- Multi-door / parallel-door hallway:
-        -- 1) Issue team-wide cover on Door 2 FIRST so EVERY officer in the target element
-        --    immediately stops clearing (no one crosses while orders settle).
+        -- 1) Issue full team-wide cover on Door 2 FIRST so EVERY officer in the element
+        --    immediately stops clearing and enters TeamCoverAreaActivity.
         local pt2 = make_cover_point(nearby_doors[2], refZ)
         local ok_team, status_team = SWU.issue("cover", {
             widget = widget,
-            team   = target_team,
+            team   = team,
             mode   = "temporary",
             point  = pt2,
         })
@@ -1059,7 +987,7 @@ local function issue_hold_for_element(widget, team, all_officers, entered_office
         local assigned = {}
         local function pick_closest_officer(door)
             local best_idx, best_d = nil, math.huge
-            for i, off in ipairs(target_officers) do
+            for i, off in ipairs(officers) do
                 if not assigned[i] and valid(off.pawn) then
                     local d = dist2d(off.loc, door.loc)
                     if d < best_d then
@@ -1078,8 +1006,8 @@ local function issue_hold_for_element(widget, team, all_officers, entered_office
             local pt1 = make_cover_point(nearby_doors[1], refZ)
             ok_off1, status_off1 = SWU.issue("cover", {
                 widget  = widget,
-                team    = target_team,
-                officer = target_officers[idx1].pawn,
+                team    = team,
+                officer = officers[idx1].pawn,
                 mode    = "temporary",
                 point   = pt1,
             })
@@ -1088,7 +1016,7 @@ local function issue_hold_for_element(widget, team, all_officers, entered_office
 
         -- 3) If 3+ doors and 3+ officers (e.g., Gold clear), cover extra doors while
         --    keeping at least 1 officer on Door 2.
-        local unassigned_count = #target_officers - (idx1 and 1 or 0)
+        local unassigned_count = #officers - (idx1 and 1 or 0)
         for d_idx = 3, #nearby_doors do
             if unassigned_count <= 1 then break end
             local idx_extra = pick_closest_officer(nearby_doors[d_idx])
@@ -1098,18 +1026,18 @@ local function issue_hold_for_element(widget, team, all_officers, entered_office
             local pt_extra = make_cover_point(nearby_doors[d_idx], refZ)
             local ok_e, st_e = SWU.issue("cover", {
                 widget  = widget,
-                team    = target_team,
-                officer = target_officers[idx_extra].pawn,
+                team    = team,
+                officer = officers[idx_extra].pawn,
                 mode    = "temporary",
                 point   = pt_extra,
             })
             if ok_e then any_ok = true end
-            log(string.format("HOLD-SPLIT team=%s(target=%s) door#%d ok=%s status=%s",
-                team, target_team, d_idx, tostring(ok_e), tostring(st_e)))
+            log(string.format("HOLD-SPLIT team=%s door#%d ok=%s status=%s",
+                team, d_idx, tostring(ok_e), tostring(st_e)))
         end
 
-        log(string.format("HOLD-MULTI team=%s(target=%s) mode=%s doors=%d officers=%d entered=%d/%d team_cover=%s(%s) off1_cover=%s(%s)",
-            team, target_team, mode_tag, #nearby_doors, #target_officers, entered_count, total_count,
+        log(string.format("HOLD-MULTI team=%s mode=%s doors=%d officers=%d entered=%d/%d team_cover=%s(%s) off1_cover=%s(%s)",
+            team, mode_tag, #nearby_doors, #officers, entered_count or 0, #officers,
             tostring(ok_team), tostring(status_team),
             tostring(ok_off1), tostring(status_off1)))
     end
@@ -1433,7 +1361,7 @@ local function tick()
         -- Fire at most ONE hold per clear session, and ONLY after >= min(2, #officers)
         -- have crossed past the entry doorway (latched in session.entered).
         if not session.triggered and now >= session.cooldown_until then
-            local element_ready, _, entered_officers = compute_entry_progress(session, officers)
+            local element_ready, entered_count, entered_officers = compute_entry_progress(session, officers)
 
             local trigger_officer = nil
             local primary_door = nil
@@ -1478,13 +1406,13 @@ local function tick()
                 end
 
                 table.sort(nearby, function(a, b) return a.dist < b.dist end)
-                local max_doors = math.min(#entered_officers, 3)
+                local max_doors = math.min(#officers, 3)
                 local sorted_doors = {}
                 for i = 1, math.min(#nearby, max_doors) do
                     sorted_doors[i] = nearby[i].door
                 end
 
-                issue_hold_for_element(ctx.widget, team, officers, entered_officers, sorted_doors, trigger_officer, now, trigger_mode)
+                issue_hold_for_element(ctx.widget, team, officers, entered_count, sorted_doors, trigger_officer, now, trigger_mode)
             end
         end
     end
