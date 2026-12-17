@@ -18,11 +18,17 @@ log(string.format("SWATUnleashed SDK v%s available=%s",
 -- Configuration
 -- ============================================================================
 local CONFIG = {
-    poll_active_ms            = 150,   -- Tick interval when in-mission with SWAT
+    poll_active_ms            = 100,   -- Faster tick interval when in-mission with SWAT
     poll_idle_ms              = 1000,  -- Tick interval in menu/lobby/loading
     same_floor_dz             = 180.0, -- Max vertical delta (cm) for same floor
-    trigger_dist              = 240.0, -- Max 2D distance (cm) to trigger hold on open doorway
-    multi_door_radius         = 260.0, -- Max 2D distance (cm) from officer to gather parallel open doors
+    trigger_dist              = 250.0, -- Max 2D distance (cm) from predPos for direct approach
+    lookahead_sec             = 0.45,  -- Velocity lookahead (sec) to stop before the fatal funnel
+    lookahead_max_cm          = 130.0, -- Clamp max 2D lookahead projection (cm)
+    side_cross_path_len       = 280.0, -- Projected path segment length (cm) for hallway side-doors
+    side_cross_perp_max       = 200.0, -- Max perpendicular distance (cm) from path segment to side-door
+    side_cross_pred_dist      = 260.0, -- Max 2D distance (cm) from predPos for side-door crossing
+    side_cross_min_dot        = -0.05, -- Door must not be behind current officer position
+    multi_door_radius         = 260.0, -- Max 2D distance (cm) from predPos to gather parallel open doors
     gold_merge_dist           = 900.0, -- Merge Red+Blue into Gold when both clear nearby
     entry_door_exclude_radius = 240.0, -- Exclude all doors within this radius of the entry door
     entry_door_lock_dist      = 200.0, -- Lazy lock-on distance (cm) to identify entry door during approach
@@ -53,7 +59,7 @@ local seen_activities = {}
 local seen_activity_count = 0
 local prev_door_open = {} -- [doorAddr] = bool (tracks closed->open transitions)
 
-local sessions = {} -- [teamName] = { active, triggered, last_clear_time, entry_doors, entry_door_loc, entry_dir, cooldown_until }
+local sessions = {} -- [teamName] = { active, triggered, entered, entered_officers, last_clear_time, entry_doors, entry_door_loc, entry_dir, cooldown_until }
 local latches  = {} -- [teamName] = { [doorAddr] = expireTime }
 
 local function reset_mission_state()
@@ -72,6 +78,8 @@ local function get_session(team)
         s = {
             active = false,
             triggered = false,
+            entered = false,
+            entered_officers = {},
             last_clear_time = 0,
             entry_doors = {},
             entry_door_loc = nil,
@@ -648,9 +656,19 @@ local function collect_world_doors(world, include_prop_summary)
 end
 
 -- ============================================================================
--- Approach detection, lazy entry-door lock-on & multi-door hold
+-- Approach detection, velocity lookahead, side-door crossing & entry-door gate
 -- (No reflected raytrace calls like LineOfSightTo -- pure safe geometry only)
 -- ============================================================================
+local function predict_pos_2d(officer)
+    local speed2d = math.sqrt(officer.vel.X * officer.vel.X + officer.vel.Y * officer.vel.Y)
+    if speed2d < CONFIG.min_move_speed then
+        return officer.loc.X, officer.loc.Y, speed2d, 0.0, 0.0
+    end
+    local vx, vy = officer.vel.X / speed2d, officer.vel.Y / speed2d
+    local proj = math.min(speed2d * CONFIG.lookahead_sec, CONFIG.lookahead_max_cm)
+    return officer.loc.X + vx * proj, officer.loc.Y + vy * proj, speed2d, vx, vy
+end
+
 local function is_in_front_hemisphere(officer, door, min_dot)
     local dx = door.loc.X - officer.loc.X
     local dy = door.loc.Y - officer.loc.Y
@@ -673,40 +691,60 @@ local function is_in_front_hemisphere(officer, door, min_dot)
     return false
 end
 
-local function is_approaching_door(officer, door, max_dist)
+local function is_approaching_door(officer, door)
     if math.abs(door.loc.Z - officer.loc.Z) >= CONFIG.same_floor_dz then
-        return false, nil
+        return false, nil, nil
     end
 
-    local dx = door.loc.X - officer.loc.X
-    local dy = door.loc.Y - officer.loc.Y
-    local d = math.sqrt(dx * dx + dy * dy)
-    if d > max_dist or d < 1.0 then
-        return false, d
-    end
-
-    -- Require active movement toward the doorway AND facing generally toward it
-    local speed2d = math.sqrt(officer.vel.X * officer.vel.X + officer.vel.Y * officer.vel.Y)
+    local predX, predY, speed2d, vx, vy = predict_pos_2d(officer)
     if speed2d < CONFIG.min_move_speed then
-        return false, d
+        return false, nil, nil
     end
 
-    local vx, vy = officer.vel.X / speed2d, officer.vel.Y / speed2d
-    local ndx, ndy = dx / d, dy / d
+    local cdx = door.loc.X - officer.loc.X
+    local cdy = door.loc.Y - officer.loc.Y
+    local cur_d = math.sqrt(cdx * cdx + cdy * cdy)
+    if cur_d < 1.0 then
+        return false, cur_d, nil
+    end
+
+    local pdx = door.loc.X - predX
+    local pdy = door.loc.Y - predY
+    local pred_d = math.sqrt(pdx * pdx + pdy * pdy)
+
+    local ndx, ndy = cdx / cur_d, cdy / cur_d
     local move_dot = dot2d(vx, vy, ndx, ndy)
-    if move_dot <= CONFIG.approach_move_dot then
-        return false, d
-    end
 
-    local flen = math.sqrt(officer.fwd.X * officer.fwd.X + officer.fwd.Y * officer.fwd.Y)
-    if flen > 0.01 then
-        local fx, fy = officer.fwd.X / flen, officer.fwd.Y / flen
-        if dot2d(fx, fy, ndx, ndy) < CONFIG.approach_face_dot then
-            return false, d
+    -- 1. Direct approach (with velocity lookahead to stop before the fatal funnel)
+    if pred_d <= CONFIG.trigger_dist and move_dot > CONFIG.approach_move_dot then
+        local face_ok = true
+        local flen = math.sqrt(officer.fwd.X * officer.fwd.X + officer.fwd.Y * officer.fwd.Y)
+        if flen > 0.01 then
+            local fx, fy = officer.fwd.X / flen, officer.fwd.Y / flen
+            if dot2d(fx, fy, ndx, ndy) < CONFIG.approach_face_dot then
+                face_ok = false
+            end
+        end
+        if face_ok then
+            return true, pred_d, "direct"
         end
     end
 
-    return true, d
+    -- 2. Hallway side-door crossing: moving past an open side doorway at 70-90 deg
+    if move_dot >= CONFIG.side_cross_min_dot and pred_d <= CONFIG.side_cross_pred_dist then
+        local t = dot2d(cdx, cdy, vx, vy)
+        local t_clamped = math.max(0.0, math.min(CONFIG.side_cross_path_len, t))
+        local qx = officer.loc.X + vx * t_clamped
+        local qy = officer.loc.Y + vy * t_clamped
+        local perp_dx = door.loc.X - qx
+        local perp_dy = door.loc.Y - qy
+        local perp_d = math.sqrt(perp_dx * perp_dx + perp_dy * perp_dy)
+        if perp_d <= CONFIG.side_cross_perp_max then
+            return true, pred_d, "side_cross"
+        end
+    end
+
+    return false, pred_d, nil
 end
 
 local function extract_activity_entry_door(officers)
@@ -849,17 +887,18 @@ local function try_lock_entry_door(session, officers, doors, newly_opened, is_in
     return nil, 0, nil
 end
 
--- Returns (element_ready, entered_count, past_threshold_count).
+-- Returns (element_ready, entered_count, entered_list).
 -- NEVER defaults to ready when entry_door_loc is nil!
+-- Arms once >= min(2, #officers) cross >= 150 cm past entry door and latches
+-- session.entered = true (and per-officer entered state) so U-turn rooms never un-enter.
 local function compute_entry_progress(session, officers)
     if not session.entry_door_loc then
-        return false, 0, 0
+        return false, 0, {}
     end
 
     local entry = session.entry_door_loc
     local dir = session.entry_dir
-    local entered_count = 0
-    local past_threshold = 0
+    local entered_list = {}
 
     for _, off in ipairs(officers) do
         local pen
@@ -868,27 +907,21 @@ local function compute_entry_progress(session, officers)
         else
             pen = dist2d(off.loc, entry)
         end
-        if pen >= CONFIG.entry_penetration_min then
-            entered_count = entered_count + 1
+        if pen >= CONFIG.entry_penetration_min and off.addr then
+            session.entered_officers[off.addr] = true
         end
-        if pen >= 0.0 then
-            past_threshold = past_threshold + 1
+        if off.addr and session.entered_officers[off.addr] then
+            entered_list[#entered_list + 1] = off
         end
     end
 
-    local n = #officers
-    local ready = false
-    if n == 1 then
-        ready = (entered_count >= 1)
-    elseif n == 2 then
-        -- Both officers in a 2-man element must be >= 150 cm inside
-        ready = (entered_count >= 2)
-    else
-        -- 3-4 officer Gold clear: at least 2 officers >= 150 cm inside AND at least n-1 past threshold
-        ready = (entered_count >= 2 and past_threshold >= (n - 1))
+    local entered_count = #entered_list
+    local required = math.min(2, #officers)
+    if entered_count >= required then
+        session.entered = true
     end
 
-    return ready, entered_count, past_threshold
+    return session.entered == true, entered_count, entered_list
 end
 
 local function is_entry_door_for(team, doorAddr)
@@ -915,33 +948,108 @@ local function make_cover_point(door, refZ)
     return { X = door.loc.X, Y = door.loc.Y, Z = refZ + CONFIG.aim_height_offset }
 end
 
-local function issue_hold_for_element(widget, team, officers, nearby_doors, trigger_officer, now, entered_count)
+local function issue_hold_for_element(widget, team, all_officers, entered_officers, nearby_doors, trigger_officer, now, trigger_mode)
     if not SWU.available() then return false end
-    if #nearby_doors == 0 or #officers == 0 then return false end
+    if #nearby_doors == 0 or #entered_officers == 0 then return false end
 
     local refZ = trigger_officer.loc.Z
     local any_ok = false
+    local entered_count = #entered_officers
+    local total_count = #all_officers
+    local mode_tag = tostring(trigger_mode or "direct")
 
-    if #nearby_doors == 1 or #officers == 1 then
-        -- Single open door (or solo living officer): hold the entire clearing element on Door 1.
+    -- Determine whether to issue a team-wide cover or entered-only cover:
+    -- If all clearing officers have entered, issue team cover to `team`.
+    -- If only a subset entered on Gold (e.g. 2 inside, 2 parked at doorframe),
+    -- issue team cover to the entered sub-element (if pure red or pure blue) OR
+    -- individual officer covers ONLY to the entered officers so outside teammates stay free.
+    local use_team_order = (entered_count >= total_count)
+    local target_team = team
+    local target_officers = all_officers
+
+    if not use_team_order then
+        target_officers = entered_officers
+        if team == "gold" then
+            local all_red, all_blue = 0, 0
+            local ent_red, ent_blue = 0, 0
+            for _, o in ipairs(all_officers) do
+                if o.team == "red" then all_red = all_red + 1
+                elseif o.team == "blue" then all_blue = all_blue + 1 end
+            end
+            for _, o in ipairs(entered_officers) do
+                if o.team == "red" then ent_red = ent_red + 1
+                elseif o.team == "blue" then ent_blue = ent_blue + 1 end
+            end
+            if all_red > 0 and ent_red == all_red and ent_blue == 0 then
+                use_team_order = true
+                target_team = "red"
+            elseif all_blue > 0 and ent_blue == all_blue and ent_red == 0 then
+                use_team_order = true
+                target_team = "blue"
+            end
+        end
+    end
+
+    if not use_team_order then
+        -- Partial/mixed entry: issue individual covers ONLY to the officers who actually entered
+        local assigned = {}
+        local function pick_closest_entered(door)
+            local best_idx, best_d = nil, math.huge
+            for i, off in ipairs(target_officers) do
+                if not assigned[i] and valid(off.pawn) then
+                    local d = dist2d(off.loc, door.loc)
+                    if d < best_d then
+                        best_d = d
+                        best_idx = i
+                    end
+                end
+            end
+            return best_idx
+        end
+
+        local ok_count = 0
+        for i = 1, #target_officers do
+            local door_idx = ((i - 1) % #nearby_doors) + 1
+            local door = nearby_doors[door_idx]
+            local off_idx = pick_closest_entered(door)
+            if not off_idx then break end
+            assigned[off_idx] = true
+            local off = target_officers[off_idx]
+            local pt = make_cover_point(door, refZ)
+            local ok_i = SWU.issue("cover", {
+                widget  = widget,
+                team    = off.team or team,
+                officer = off.pawn,
+                mode    = "temporary",
+                point   = pt,
+            })
+            if ok_i then
+                any_ok = true
+                ok_count = ok_count + 1
+            end
+        end
+        log(string.format("HOLD-ENTERED team=%s mode=%s doors=%d entered=%d/%d issued=%d",
+            team, mode_tag, #nearby_doors, entered_count, total_count, ok_count))
+    elseif #nearby_doors == 1 or #target_officers == 1 then
+        -- Single open door (or solo living officer): hold the entered element on Door 1.
         local pt1 = make_cover_point(nearby_doors[1], refZ)
         local ok, status = SWU.issue("cover", {
             widget = widget,
-            team   = team,
+            team   = target_team,
             mode   = "temporary",
             point  = pt1,
         })
         any_ok = ok
-        log(string.format("HOLD team=%s doors=1 entered=%d/%d ok=%s status=%s door=%s",
-            team, entered_count or 0, #officers, tostring(ok), tostring(status), nearby_doors[1].name))
+        log(string.format("HOLD team=%s(target=%s) mode=%s doors=1 entered=%d/%d ok=%s status=%s door=%s",
+            team, target_team, mode_tag, entered_count, total_count, tostring(ok), tostring(status), nearby_doors[1].name))
     else
         -- Multi-door / parallel-door hallway:
-        -- 1) Issue team-wide cover on Door 2 FIRST so EVERY officer in the element
+        -- 1) Issue team-wide cover on Door 2 FIRST so EVERY officer in the target element
         --    immediately stops clearing (no one crosses while orders settle).
         local pt2 = make_cover_point(nearby_doors[2], refZ)
         local ok_team, status_team = SWU.issue("cover", {
             widget = widget,
-            team   = team,
+            team   = target_team,
             mode   = "temporary",
             point  = pt2,
         })
@@ -951,7 +1059,7 @@ local function issue_hold_for_element(widget, team, officers, nearby_doors, trig
         local assigned = {}
         local function pick_closest_officer(door)
             local best_idx, best_d = nil, math.huge
-            for i, off in ipairs(officers) do
+            for i, off in ipairs(target_officers) do
                 if not assigned[i] and valid(off.pawn) then
                     local d = dist2d(off.loc, door.loc)
                     if d < best_d then
@@ -970,8 +1078,8 @@ local function issue_hold_for_element(widget, team, officers, nearby_doors, trig
             local pt1 = make_cover_point(nearby_doors[1], refZ)
             ok_off1, status_off1 = SWU.issue("cover", {
                 widget  = widget,
-                team    = team,
-                officer = officers[idx1].pawn,
+                team    = target_team,
+                officer = target_officers[idx1].pawn,
                 mode    = "temporary",
                 point   = pt1,
             })
@@ -980,7 +1088,7 @@ local function issue_hold_for_element(widget, team, officers, nearby_doors, trig
 
         -- 3) If 3+ doors and 3+ officers (e.g., Gold clear), cover extra doors while
         --    keeping at least 1 officer on Door 2.
-        local unassigned_count = #officers - (idx1 and 1 or 0)
+        local unassigned_count = #target_officers - (idx1 and 1 or 0)
         for d_idx = 3, #nearby_doors do
             if unassigned_count <= 1 then break end
             local idx_extra = pick_closest_officer(nearby_doors[d_idx])
@@ -990,18 +1098,18 @@ local function issue_hold_for_element(widget, team, officers, nearby_doors, trig
             local pt_extra = make_cover_point(nearby_doors[d_idx], refZ)
             local ok_e, st_e = SWU.issue("cover", {
                 widget  = widget,
-                team    = team,
-                officer = officers[idx_extra].pawn,
+                team    = target_team,
+                officer = target_officers[idx_extra].pawn,
                 mode    = "temporary",
                 point   = pt_extra,
             })
             if ok_e then any_ok = true end
-            log(string.format("HOLD-SPLIT team=%s door#%d ok=%s status=%s",
-                team, d_idx, tostring(ok_e), tostring(st_e)))
+            log(string.format("HOLD-SPLIT team=%s(target=%s) door#%d ok=%s status=%s",
+                team, target_team, d_idx, tostring(ok_e), tostring(st_e)))
         end
 
-        log(string.format("HOLD-MULTI team=%s doors=%d officers=%d entered=%d/%d team_cover=%s(%s) off1_cover=%s(%s)",
-            team, #nearby_doors, #officers, entered_count or 0, #officers,
+        log(string.format("HOLD-MULTI team=%s(target=%s) mode=%s doors=%d officers=%d entered=%d/%d team_cover=%s(%s) off1_cover=%s(%s)",
+            team, target_team, mode_tag, #nearby_doors, #target_officers, entered_count, total_count,
             tostring(ok_team), tostring(status_team),
             tostring(ok_off1), tostring(status_off1)))
     end
@@ -1207,8 +1315,9 @@ local function tick()
                     end
                     local list = clearing_by_team[team] or clearing_by_team.gold
                     list[#list + 1] = {
-                        pawn = pawn, -- single-tick only; never retained across ticks
-                        act  = act,  -- single-tick only
+                        addr = safe_addr(pawn), -- scalar identity for session.entered_officers
+                        pawn = pawn,            -- single-tick only; never retained across ticks
+                        act  = act,             -- single-tick only
                         team = team,
                         loc  = kin.loc,
                         vel  = kin.vel,
@@ -1238,6 +1347,8 @@ local function tick()
             if s and s.active and (now - s.last_clear_time) > CONFIG.session_idle_reset_sec then
                 s.active = false
                 s.triggered = false
+                s.entered = false
+                s.entered_officers = {}
                 s.entry_doors = {}
                 s.entry_door_loc = nil
                 s.entry_dir = nil
@@ -1301,6 +1412,8 @@ local function tick()
         if not session.active then
             session.active = true
             session.triggered = false
+            session.entered = false
+            session.entered_officers = {}
             session.entry_doors = {}
             session.entry_door_loc = nil
             session.entry_dir = nil
@@ -1317,26 +1430,28 @@ local function tick()
         end
         session.last_clear_time = now
 
-        -- Fire at most ONE hold per clear session, and ONLY after the element has
-        -- identified and crossed past its entry doorway.
+        -- Fire at most ONE hold per clear session, and ONLY after >= min(2, #officers)
+        -- have crossed past the entry doorway (latched in session.entered).
         if not session.triggered and now >= session.cooldown_until then
-            local element_ready, entered_count = compute_entry_progress(session, officers)
+            local element_ready, _, entered_officers = compute_entry_progress(session, officers)
 
             local trigger_officer = nil
             local primary_door = nil
+            local trigger_mode = nil
             local best_dist = math.huge
 
-            if element_ready then
-                for _, off in ipairs(officers) do
+            if element_ready and #entered_officers > 0 then
+                for _, off in ipairs(entered_officers) do
                     for _, door in ipairs(doors) do
                         if door.open
                             and not is_entry_door_for(team, door.addr)
                             and not is_latched_for(team, door.addr, now) then
-                            local approaching, d = is_approaching_door(off, door, CONFIG.trigger_dist)
+                            local approaching, d, mode = is_approaching_door(off, door)
                             if approaching and d and d < best_dist then
                                 best_dist = d
                                 trigger_officer = off
                                 primary_door = door
+                                trigger_mode = mode
                             end
                         end
                     end
@@ -1345,29 +1460,31 @@ local function tick()
 
             if trigger_officer and primary_door then
                 -- Gather nearby open, non-entry, non-latched doors in front of the triggering officer
+                local predX, predY = predict_pos_2d(trigger_officer)
+                local pred_loc = { X = predX, Y = predY, Z = trigger_officer.loc.Z }
                 local nearby = {}
                 for _, door in ipairs(doors) do
                     if door.open
                         and not is_entry_door_for(team, door.addr)
                         and not is_latched_for(team, door.addr, now)
                         and math.abs(door.loc.Z - trigger_officer.loc.Z) < CONFIG.same_floor_dz then
-                        local d_off = dist2d(trigger_officer.loc, door.loc)
+                        local d_pred = dist2d(pred_loc, door.loc)
                         if door.addr == primary_door.addr
-                            or (d_off <= CONFIG.multi_door_radius
+                            or (d_pred <= CONFIG.multi_door_radius
                                 and is_in_front_hemisphere(trigger_officer, door, CONFIG.multi_door_front_dot)) then
-                            nearby[#nearby + 1] = { door = door, dist = d_off }
+                            nearby[#nearby + 1] = { door = door, dist = d_pred }
                         end
                     end
                 end
 
                 table.sort(nearby, function(a, b) return a.dist < b.dist end)
-                local max_doors = math.min(#officers, 3)
+                local max_doors = math.min(#entered_officers, 3)
                 local sorted_doors = {}
                 for i = 1, math.min(#nearby, max_doors) do
                     sorted_doors[i] = nearby[i].door
                 end
 
-                issue_hold_for_element(ctx.widget, team, officers, sorted_doors, trigger_officer, now, entered_count)
+                issue_hold_for_element(ctx.widget, team, officers, entered_officers, sorted_doors, trigger_officer, now, trigger_mode)
             end
         end
     end
