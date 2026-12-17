@@ -957,77 +957,98 @@ local function min_dist_to_door(sub_officers, door)
     return best
 end
 
-local function compute_long_security_point(long_officers, door1, entry_dir)
-    local cx, cy, cz = 0.0, 0.0, 0.0
-    local mvx, mvy, mv_count = 0.0, 0.0, 0
-    local fwx, fwy, fw_count = 0.0, 0.0, 0
+local TEAM_ENUM = { red = 1, blue = 2, gold = 5 }
 
-    for _, off in ipairs(long_officers) do
+local function compute_officers_centroid(sub_officers)
+    local cx, cy, cz = 0.0, 0.0, 0.0
+    local n = #sub_officers
+    if n == 0 then return nil end
+    for _, off in ipairs(sub_officers) do
         cx = cx + off.loc.X
         cy = cy + off.loc.Y
         cz = cz + off.loc.Z
-
-        local speed2d = math.sqrt(off.vel.X * off.vel.X + off.vel.Y * off.vel.Y)
-        if speed2d >= 20.0 then
-            mvx = mvx + (off.vel.X / speed2d)
-            mvy = mvy + (off.vel.Y / speed2d)
-            mv_count = mv_count + 1
-        end
-
-        local flen = math.sqrt(off.fwd.X * off.fwd.X + off.fwd.Y * off.fwd.Y)
-        if flen > 0.01 then
-            fwx = fwx + (off.fwd.X / flen)
-            fwy = fwy + (off.fwd.Y / flen)
-            fw_count = fw_count + 1
-        end
     end
-
-    local n = #long_officers
-    cx, cy, cz = cx / n, cy / n, cz / n
-
-    local fx, fy = nil, nil
-    if mv_count > 0 then
-        local len = math.sqrt(mvx * mvx + mvy * mvy)
-        if len >= 0.05 then fx, fy = mvx / len, mvy / len end
-    end
-    if not fx and fw_count > 0 then
-        local len = math.sqrt(fwx * fwx + fwy * fwy)
-        if len >= 0.05 then fx, fy = fwx / len, fwy / len end
-    end
-    if not fx and entry_dir then
-        fx, fy = entry_dir.X, entry_dir.Y
-    end
-    if not fx then
-        local adx, ady = cx - door1.loc.X, cy - door1.loc.Y
-        local alen = math.sqrt(adx * adx + ady * ady)
-        if alen >= 1.0 then
-            fx, fy = adx / alen, ady / alen
-        else
-            fx, fy = 1.0, 0.0
-        end
-    end
-
-    -- Safety check: if forward vector points straight at door1 (within ~25 deg, cos=0.9063)
-    -- and entry_dir is available and diverges, prefer entry_dir so long_team holds down
-    -- the hallway/room rather than stacking on door1.
-    local tdx, tdy = door1.loc.X - cx, door1.loc.Y - cy
-    local tlen = math.sqrt(tdx * tdx + tdy * tdy)
-    if tlen >= 1.0 and entry_dir then
-        local ntdx, ntdy = tdx / tlen, tdy / tlen
-        if dot2d(fx, fy, ntdx, ntdy) > 0.9063
-            and dot2d(entry_dir.X, entry_dir.Y, ntdx, ntdy) <= 0.9063 then
-            fx, fy = entry_dir.X, entry_dir.Y
-        end
-    end
-
-    return {
-        X = cx + fx * 500.0,
-        Y = cy + fy * 500.0,
-        Z = cz + CONFIG.aim_height_offset,
-    }
+    return { X = cx / n, Y = cy / n, Z = cz / n }
 end
 
-local function issue_hold_for_element(widget, team, officers, entered_count, nearby_doors, trigger_officer, now, trigger_mode, entry_dir)
+-- Verifies that `target`'s reflected `GiveHoldCommand` UFunction takes exactly 1
+-- non-return parameter (ETeamType) before invoking it, preventing any signature mismatch.
+local function has_single_param_give_hold(target)
+    if not valid(target) then return false end
+    local ok, cls = pcall(function() return target:GetClass() end)
+    if not (ok and valid(cls)) then return false end
+    local found_fn = nil
+    pcall(function()
+        cls:ForEachFunction(function(fn)
+            if found_fn then return end
+            local fname = safe_fullname(fn)
+            local short = fname:match("([^:]+)$") or fname
+            if short == "GiveHoldCommand" then
+                found_fn = fn
+            end
+        end)
+    end)
+    if not valid(found_fn) then return false end
+
+    local param_count = 0
+    local scan_ok = pcall(function()
+        found_fn:ForEachProperty(function(prop)
+            local pname = safe_fullname(prop)
+            local short = pname:match("([^:]+)$") or pname
+            if short ~= "ReturnValue" then
+                param_count = param_count + 1
+            end
+        end)
+    end)
+    return scan_ok and param_count == 1
+end
+
+local function try_give_hold_command(world, widget, team_name)
+    local team_enum = TEAM_ENUM[team_name]
+    if not team_enum then return false, "invalid_team" end
+
+    -- 1. Try SwatCommandWidget:GiveHoldCommand(ETeamType)
+    if valid(widget) and has_single_param_give_hold(widget) then
+        local ok = pcall(function() widget:GiveHoldCommand(team_enum) end)
+        if ok then return true, "widget:GiveHoldCommand" end
+    end
+
+    -- 2. Try same-world SWATManager:GiveHoldCommand(ETeamType)
+    if valid(world) then
+        for _, mgr in ipairs(FindAllOf("SWATManager") or {}) do
+            if valid(mgr) then
+                local w_ok, mw = pcall(function() return mgr:GetWorld() end)
+                if w_ok and same(mw, world) and has_single_param_give_hold(mgr) then
+                    local ok = pcall(function() mgr:GiveHoldCommand(team_enum) end)
+                    if ok then return true, "SWATManager:GiveHoldCommand" end
+                end
+            end
+        end
+    end
+
+    return false, "unavailable"
+end
+
+local function issue_long_team_hold(world, widget, long_team, long_officers)
+    local hold_ok, hold_method = try_give_hold_command(world, widget, long_team)
+    if hold_ok then
+        return true, hold_method
+    end
+
+    -- Clean fallback: SWU.issue("move", ...) to long_team's current centroid cancels
+    -- TeamBreachAndClearActivity via SWATUnleashed's C++ API and drops long_team into
+    -- native Hold/idle scanning without forcing them to stare at a wall.
+    local centroid = compute_officers_centroid(long_officers)
+    if not centroid then return false, "no_centroid" end
+    local ok_mv, st_mv = SWU.issue("move", {
+        widget = widget,
+        team   = long_team,
+        point  = centroid,
+    })
+    return ok_mv == true, "swu_move:" .. tostring(st_mv)
+end
+
+local function issue_hold_for_element(world, widget, team, officers, entered_count, nearby_doors, trigger_officer, now, trigger_mode)
     if not SWU.available() then return false end
     if #nearby_doors == 0 or #officers == 0 then return false end
 
@@ -1047,8 +1068,8 @@ local function issue_hold_for_element(widget, team, officers, entered_count, nea
 
     if has_both_subteams and #nearby_doors == 1 then
         -- Split-Sector Security (1 open door, Gold with both Red & Blue):
-        -- Closer sub-element covers door1 via team-level cover; other sub-element holds
-        -- long/forward security 500 cm ahead via team-level cover.
+        -- Closer sub-element covers door1 via team-level cover; other sub-element gets
+        -- native HOLD (or SWU move-to-centroid fallback) so they scan open angles/balconies.
         local d_red = min_dist_to_door(red_officers, nearby_doors[1])
         local d_blue = min_dist_to_door(blue_officers, nearby_doors[1])
         local door_team, long_team, long_officers
@@ -1059,7 +1080,6 @@ local function issue_hold_for_element(widget, team, officers, entered_count, nea
         end
 
         local door1_pt = make_cover_point(nearby_doors[1], refZ)
-        local long_pt = compute_long_security_point(long_officers, nearby_doors[1], entry_dir)
 
         local ok_door, st_door = SWU.issue("cover", {
             widget = widget,
@@ -1067,16 +1087,11 @@ local function issue_hold_for_element(widget, team, officers, entered_count, nea
             mode   = "temporary",
             point  = door1_pt,
         })
-        local ok_long, st_long = SWU.issue("cover", {
-            widget = widget,
-            team   = long_team,
-            mode   = "temporary",
-            point  = long_pt,
-        })
+        local ok_long, long_method = issue_long_team_hold(world, widget, long_team, long_officers)
         any_ok = (ok_door == true) or (ok_long == true)
-        log(string.format("HOLD-SPLIT-SECTOR team=gold mode=%s door_team=%s(ok=%s,%s) long_team=%s(ok=%s,%s) entered=%d/%d door=%s",
+        log(string.format("HOLD-SPLIT-SECTOR team=gold mode=%s door_team=%s(ok=%s,%s) long_team=%s(ok=%s,method=%s) entered=%d/%d door=%s",
             mode_tag, door_team, tostring(ok_door), tostring(st_door),
-            long_team, tostring(ok_long), tostring(st_long),
+            long_team, tostring(ok_long), tostring(long_method),
             entered_count or 0, #officers, nearby_doors[1].name))
     elseif has_both_subteams and #nearby_doors >= 2 then
         -- Split-Sector Security (2+ open doors, Gold with both Red & Blue):
@@ -1362,6 +1377,10 @@ local function run_probe()
         { "open", "close", "state", "broken", "lock", "wedge", "angle", "door" })
     dump_class_members("/Script/ReadyOrNot.DoorwayWithoutDoor",
         { "open", "close", "state", "broken", "door" })
+    dump_class_members("/Script/ReadyOrNot.SWATManager",
+        { "hold", "command", "cover", "move" })
+    dump_class_members("/Script/ReadyOrNot.SwatCommandWidget",
+        { "hold", "command", "cover", "move" })
     log("========== ODH PROBE END ==========")
 end
 
@@ -1591,7 +1610,7 @@ local function tick()
                     sorted_doors[i] = nearby[i].door
                 end
 
-                issue_hold_for_element(ctx.widget, team, officers, entered_count, sorted_doors, trigger_officer, now, trigger_mode, session.entry_dir)
+                issue_hold_for_element(ctx.world, ctx.widget, team, officers, entered_count, sorted_doors, trigger_officer, now, trigger_mode)
             end
         end
     end
