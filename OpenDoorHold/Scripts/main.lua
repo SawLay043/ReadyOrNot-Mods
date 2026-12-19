@@ -60,13 +60,23 @@ local seen_activities = {}
 local seen_activity_count = 0
 local prev_door_open = {} -- [doorAddr] = bool (tracks closed->open transitions)
 
-local TOAST_SHARED_KEY = "OpenDoorHold.ModeToast.V1"
 local TOAST_DURATION_MS = 2500
+local toast_label = nil
+local toast_epoch = 0
+local toast_world_addr = nil
+local toast_canvas_addr = nil
 local toast_seq = 0
 local toast_failed_canvas = nil
 
 local sessions = {} -- [teamName] = { active, triggered, entered, entered_officers, last_clear_time, entry_doors, entry_door_loc, entry_dir, cooldown_until }
 local latches  = {} -- [teamName] = { [doorAddr] = expireTime }
+
+local function clear_toast_ref()
+    toast_label = nil
+    toast_epoch = 0
+    toast_world_addr = nil
+    toast_canvas_addr = nil
+end
 
 local function reset_mission_state()
     sessions = {}
@@ -78,7 +88,7 @@ local function reset_mission_state()
     seen_activity_count = 0
     toast_seq = toast_seq + 1
     toast_failed_canvas = nil
-    pcall(function() ModRef:SetSharedVariable(TOAST_SHARED_KEY, nil) end)
+    clear_toast_ref()
 end
 
 local function get_session(team)
@@ -1651,24 +1661,28 @@ local function show_mode_toast(current_mode)
     local style = TOAST_STYLES[current_mode] or TOAST_STYLES.cover
     local ok, err = pcall(function()
         local ctx = find_local_player_context()
-        if not ctx or not valid(ctx.pawn) then return end
+        if not ctx or not valid(ctx.pawn) or not valid(ctx.world) then return end
         local hud = ctx.pawn.HumanCharacterWidget_V2
         if not valid(hud) then return end
         local next_canvas = hud.CanvasPanel_Main
         if not valid(next_canvas) then return end
-        local canvas_addr = safe_addr(next_canvas)
-        if not canvas_addr or canvas_addr == toast_failed_canvas then return end
+        local cur_world_addr = safe_addr(ctx.world)
+        local cur_canvas_addr = safe_addr(next_canvas)
+        if not cur_world_addr or not cur_canvas_addr or cur_canvas_addr == toast_failed_canvas then return end
 
-        local label = ModRef:GetSharedVariable(TOAST_SHARED_KEY)
-        if not (valid(label) and same(label:GetParent(), next_canvas)) then
-            if valid(label) then pcall(function() label:RemoveFromParent() end) end
-            ModRef:SetSharedVariable(TOAST_SHARED_KEY, nil)
+        -- Invalidate cached TextBlock BEFORE ever touching :IsValid() if map/world/canvas changed
+        if toast_epoch ~= epoch or toast_world_addr ~= cur_world_addr or toast_canvas_addr ~= cur_canvas_addr then
+            clear_toast_ref()
+        end
+
+        local label = toast_label
+        if not (label ~= nil and valid(label) and same(label:GetParent(), next_canvas)) then
+            clear_toast_ref()
             local text_class = get_class("/Script/UMG.TextBlock")
             if not valid(text_class) then error("UMG.TextBlock class unavailable") end
             if not valid(hud.WidgetTree) then error("HUD WidgetTree unavailable") end
             label = StaticConstructObject(text_class, hud.WidgetTree)
             if not valid(label) then error("could not construct toast TextBlock") end
-            ModRef:SetSharedVariable(TOAST_SHARED_KEY, label)
 
             label:SetJustification(2) -- Right aligned
             label:SetAutoWrapText(false)
@@ -1686,6 +1700,11 @@ local function show_mode_toast(current_mode)
             slot:SetSize({ X = 360, Y = 34 })
             slot:SetAutoSize(false)
             slot:SetZOrder(10000)
+
+            toast_label = label
+            toast_epoch = epoch
+            toast_world_addr = cur_world_addr
+            toast_canvas_addr = cur_canvas_addr
         end
 
         label:SetText(FText(style.text))
@@ -1706,28 +1725,47 @@ local function show_mode_toast(current_mode)
                 end
             end)
         end
-        pcall(function()
-            local prev = ModRef:GetSharedVariable(TOAST_SHARED_KEY)
-            if valid(prev) then prev:RemoveFromParent() end
-            ModRef:SetSharedVariable(TOAST_SHARED_KEY, nil)
-        end)
+        clear_toast_ref()
         log("toast error: " .. tostring(err))
         return
     end
 
-    -- Auto-hide after 2.5s (epoch- and seq-gated; never retains UObjects)
+    -- Auto-hide after 2.5s (epoch-, seq-, world-, and canvas-gated)
     toast_seq = toast_seq + 1
     local req_epoch, req_seq = epoch, toast_seq
     ExecuteWithDelay(TOAST_DURATION_MS, function()
         if req_epoch ~= epoch or req_seq ~= toast_seq then return end
         ExecuteInGameThread(function()
-            if req_epoch ~= epoch or req_seq ~= toast_seq then return end
-            pcall(function()
-                local lbl = ModRef:GetSharedVariable(TOAST_SHARED_KEY)
-                if valid(lbl) then
-                    lbl:SetVisibility(2) -- Collapsed
+            if req_epoch ~= epoch or req_seq ~= toast_seq or toast_label == nil then return end
+            local hide_ok = pcall(function()
+                local ctx = find_local_player_context()
+                if not ctx or not valid(ctx.pawn) or not valid(ctx.world) then
+                    clear_toast_ref()
+                    return
+                end
+                local hud = ctx.pawn.HumanCharacterWidget_V2
+                if not valid(hud) then
+                    clear_toast_ref()
+                    return
+                end
+                local cur_canvas = hud.CanvasPanel_Main
+                local cur_world_addr = safe_addr(ctx.world)
+                local cur_canvas_addr = valid(cur_canvas) and safe_addr(cur_canvas) or nil
+                if toast_epoch ~= epoch
+                    or cur_world_addr ~= toast_world_addr
+                    or cur_canvas_addr ~= toast_canvas_addr then
+                    clear_toast_ref()
+                    return
+                end
+                if valid(toast_label) then
+                    toast_label:SetVisibility(2) -- Collapsed
+                else
+                    clear_toast_ref()
                 end
             end)
+            if not hide_ok then
+                clear_toast_ref()
+            end
         end)
     end)
 end
