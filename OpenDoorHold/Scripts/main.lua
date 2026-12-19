@@ -50,7 +50,8 @@ local CONFIG = {
 -- ============================================================================
 -- Runtime state (scalar-only; NEVER retain UObject wrappers across ticks/maps)
 -- ============================================================================
-local enabled = true
+local mode = "cover"             -- "off" | "cover" | "hold"
+local last_active_mode = "cover" -- restored by odh.toggle
 local epoch = 0
 local scheduled = false
 local diag_logged = false
@@ -58,6 +59,11 @@ local clear_logged = false
 local seen_activities = {}
 local seen_activity_count = 0
 local prev_door_open = {} -- [doorAddr] = bool (tracks closed->open transitions)
+
+local TOAST_SHARED_KEY = "OpenDoorHold.ModeToast.V1"
+local TOAST_DURATION_MS = 2500
+local toast_seq = 0
+local toast_failed_canvas = nil
 
 local sessions = {} -- [teamName] = { active, triggered, entered, entered_officers, last_clear_time, entry_doors, entry_door_loc, entry_dir, cooldown_until }
 local latches  = {} -- [teamName] = { [doorAddr] = expireTime }
@@ -70,6 +76,9 @@ local function reset_mission_state()
     clear_logged = false
     seen_activities = {}
     seen_activity_count = 0
+    toast_seq = toast_seq + 1
+    toast_failed_canvas = nil
+    pcall(function() ModRef:SetSharedVariable(TOAST_SHARED_KEY, nil) end)
 end
 
 local function get_session(team)
@@ -1056,6 +1065,16 @@ local function issue_hold_for_element(world, widget, team, officers, entered_cou
     local any_ok = false
     local mode_tag = tostring(trigger_mode or "direct")
 
+    if mode == "hold" then
+        -- Native HOLD mode: halt the triggering clearing element directly via
+        -- reflection-verified GiveHoldCommand(ETeamType) (with SWU move-to-centroid fallback)
+        -- so officers automatically rotate and cover open angles.
+        local ok_hold, hold_method = issue_long_team_hold(world, widget, team, officers)
+        any_ok = (ok_hold == true)
+        log(string.format("HOLD-NATIVE team=%s mode=%s method=%s entered=%d/%d ok=%s door=%s",
+            team, mode_tag, tostring(hold_method), entered_count or 0, #officers,
+            tostring(ok_hold), nearby_doors[1].name))
+    else
     -- Partition Gold into Red and Blue sub-elements for Split-Sector Security
     local red_officers, blue_officers = {}, {}
     if team == "gold" then
@@ -1235,6 +1254,7 @@ local function issue_hold_for_element(world, widget, team, officers, entered_cou
             tostring(ok_team), tostring(status_team),
             tostring(ok_off1), tostring(status_off1)))
     end
+    end -- if mode == "hold" else ("cover")
 
     if any_ok then
         local teams_to_latch = (team == "gold") and { "gold", "red", "blue" } or { team }
@@ -1316,8 +1336,8 @@ end
 
 local function run_probe()
     log("========== ODH PROBE BEGIN ==========")
-    log(string.format("enabled=%s swu_available=%s RefV1=%s OrderV1=%s",
-        tostring(enabled), tostring(SWU.available()),
+    log(string.format("mode=%s swu_available=%s RefV1=%s OrderV1=%s",
+        tostring(mode), tostring(SWU.available()),
         type(SWATUnleashedRefV1), type(SWATUnleashedOrderV1)))
 
     local ctx = find_local_player_context()
@@ -1388,7 +1408,7 @@ end
 -- Main tick (game thread only)
 -- ============================================================================
 local function tick()
-    if not enabled then return CONFIG.poll_idle_ms end
+    if mode == "off" then return CONFIG.poll_idle_ms end
 
     local ctx = find_local_player_context()
     if not ctx then return CONFIG.poll_idle_ms end
@@ -1619,7 +1639,101 @@ local function tick()
 end
 
 -- ============================================================================
--- Epoch-gated scheduler & hooks (never retains UObjects across map travel)
+-- UMG HUD Mode Toast (RonAIHooks/status_widget.lua pattern; zero retained UObjects)
+-- ============================================================================
+local TOAST_STYLES = {
+    off   = { text = "OPEN DOOR HOLD: OFF",   color = { R = 1.0,  G = 0.45, B = 0.45, A = 1.0 } },
+    cover = { text = "OPEN DOOR HOLD: COVER", color = { R = 1.0,  G = 0.80, B = 0.25, A = 1.0 } },
+    hold  = { text = "OPEN DOOR HOLD: HOLD",  color = { R = 0.25, G = 1.0,  B = 0.45, A = 1.0 } },
+}
+
+local function show_mode_toast(current_mode)
+    local style = TOAST_STYLES[current_mode] or TOAST_STYLES.cover
+    local ok, err = pcall(function()
+        local ctx = find_local_player_context()
+        if not ctx or not valid(ctx.pawn) then return end
+        local hud = ctx.pawn.HumanCharacterWidget_V2
+        if not valid(hud) then return end
+        local next_canvas = hud.CanvasPanel_Main
+        if not valid(next_canvas) then return end
+        local canvas_addr = safe_addr(next_canvas)
+        if not canvas_addr or canvas_addr == toast_failed_canvas then return end
+
+        local label = ModRef:GetSharedVariable(TOAST_SHARED_KEY)
+        if not (valid(label) and same(label:GetParent(), next_canvas)) then
+            if valid(label) then pcall(function() label:RemoveFromParent() end) end
+            ModRef:SetSharedVariable(TOAST_SHARED_KEY, nil)
+            local text_class = get_class("/Script/UMG.TextBlock")
+            if not valid(text_class) then error("UMG.TextBlock class unavailable") end
+            if not valid(hud.WidgetTree) then error("HUD WidgetTree unavailable") end
+            label = StaticConstructObject(text_class, hud.WidgetTree)
+            if not valid(label) then error("could not construct toast TextBlock") end
+            ModRef:SetSharedVariable(TOAST_SHARED_KEY, label)
+
+            label:SetJustification(2) -- Right aligned
+            label:SetAutoWrapText(false)
+            label:SetShadowOffset({ X = 1, Y = 1 })
+            label:SetShadowColorAndOpacity({ R = 0, G = 0, B = 0, A = 1 })
+            local font = label.Font
+            font.Size = 18
+            label:SetFont(font)
+
+            local slot = next_canvas:AddChildToCanvas(label)
+            if not valid(slot) then error("could not attach toast to HUD canvas") end
+            slot:SetAnchors({ Minimum = { X = 1, Y = 0 }, Maximum = { X = 1, Y = 0 } })
+            slot:SetAlignment({ X = 1, Y = 0 })
+            slot:SetPosition({ X = -24, Y = 64 })
+            slot:SetSize({ X = 360, Y = 34 })
+            slot:SetAutoSize(false)
+            slot:SetZOrder(10000)
+        end
+
+        label:SetText(FText(style.text))
+        label:SetColorAndOpacity({
+            SpecifiedColor = style.color,
+            ColorUseRule = 0, -- ESlateColorStylingMode::UseColor_Specified
+        })
+        label:SetVisibility(3) -- HitTestInvisible
+    end)
+
+    if not ok then
+        local ctx = find_local_player_context()
+        if ctx and valid(ctx.pawn) then
+            pcall(function()
+                local hud = ctx.pawn.HumanCharacterWidget_V2
+                if valid(hud) and valid(hud.CanvasPanel_Main) then
+                    toast_failed_canvas = safe_addr(hud.CanvasPanel_Main)
+                end
+            end)
+        end
+        pcall(function()
+            local prev = ModRef:GetSharedVariable(TOAST_SHARED_KEY)
+            if valid(prev) then prev:RemoveFromParent() end
+            ModRef:SetSharedVariable(TOAST_SHARED_KEY, nil)
+        end)
+        log("toast error: " .. tostring(err))
+        return
+    end
+
+    -- Auto-hide after 2.5s (epoch- and seq-gated; never retains UObjects)
+    toast_seq = toast_seq + 1
+    local req_epoch, req_seq = epoch, toast_seq
+    ExecuteWithDelay(TOAST_DURATION_MS, function()
+        if req_epoch ~= epoch or req_seq ~= toast_seq then return end
+        ExecuteInGameThread(function()
+            if req_epoch ~= epoch or req_seq ~= toast_seq then return end
+            pcall(function()
+                local lbl = ModRef:GetSharedVariable(TOAST_SHARED_KEY)
+                if valid(lbl) then
+                    lbl:SetVisibility(2) -- Collapsed
+                end
+            end)
+        end)
+    end)
+end
+
+-- ============================================================================
+-- Epoch-gated scheduler, mode switching & pinned module-level hooks
 -- ============================================================================
 local schedule_tick
 schedule_tick = function(delay_ms)
@@ -1643,24 +1757,70 @@ schedule_tick = function(delay_ms)
     end)
 end
 
-RegisterLoadMapPostHook(function()
+local NEXT_MODE = { off = "cover", cover = "hold", hold = "off" }
+
+local function apply_mode_on_game_thread(new_mode)
+    if new_mode ~= "off" and new_mode ~= "cover" and new_mode ~= "hold" then return end
+    mode = new_mode
+    if new_mode ~= "off" then
+        last_active_mode = new_mode
+    end
+    log("mode = " .. mode)
+    show_mode_toast(mode)
+    if mode ~= "off" and not scheduled then
+        schedule_tick(CONFIG.poll_active_ms)
+    end
+end
+
+local function on_load_map()
     epoch = epoch + 1
     scheduled = false
     class_cache = {}
     reset_mission_state()
     schedule_tick(2500)
-end)
+end
 
-RegisterConsoleCommandHandler("odh.toggle", function()
-    enabled = not enabled
-    log("enabled = " .. tostring(enabled))
-    if enabled and not scheduled then
-        schedule_tick(CONFIG.poll_active_ms)
-    end
+local function on_key_cycle_mode()
+    local req_epoch = epoch
+    ExecuteInGameThread(function()
+        if req_epoch ~= epoch then return end
+        local next_m = NEXT_MODE[mode] or "cover"
+        local ok, err = pcall(apply_mode_on_game_thread, next_m)
+        if not ok then log("cycle mode error: " .. tostring(err)) end
+    end)
+end
+
+local function on_console_toggle()
+    local req_epoch = epoch
+    ExecuteInGameThread(function()
+        if req_epoch ~= epoch then return end
+        local next_m = (mode == "off") and last_active_mode or "off"
+        local ok, err = pcall(apply_mode_on_game_thread, next_m)
+        if not ok then log("toggle error: " .. tostring(err)) end
+    end)
     return true
-end)
+end
 
-RegisterConsoleCommandHandler("odh.probe", function()
+local function on_console_mode(_, parameters)
+    local arg = (type(parameters) == "table" and type(parameters[1]) == "string") and parameters[1]:lower() or nil
+    if not arg or arg == "" then
+        log("current mode = " .. tostring(mode) .. " (usage: odh.mode off|cover|hold)")
+        return true
+    end
+    if arg ~= "off" and arg ~= "cover" and arg ~= "hold" then
+        log("invalid mode '" .. tostring(arg) .. "' (expected: off, cover, or hold)")
+        return true
+    end
+    local req_epoch = epoch
+    ExecuteInGameThread(function()
+        if req_epoch ~= epoch then return end
+        local ok, err = pcall(apply_mode_on_game_thread, arg)
+        if not ok then log("set mode error: " .. tostring(err)) end
+    end)
+    return true
+end
+
+local function on_console_probe()
     ExecuteInGameThread(function()
         local ok, err = pcall(run_probe)
         if not ok then
@@ -1668,7 +1828,13 @@ RegisterConsoleCommandHandler("odh.probe", function()
         end
     end)
     return true
-end)
+end
 
-log("loaded; commands: odh.toggle, odh.probe")
+RegisterLoadMapPostHook(on_load_map)
+RegisterKeyBind(Key.F9, on_key_cycle_mode)
+RegisterConsoleCommandHandler("odh.toggle", on_console_toggle)
+RegisterConsoleCommandHandler("odh.mode", on_console_mode)
+RegisterConsoleCommandHandler("odh.probe", on_console_probe)
+
+log("loaded; hotkey: F9 (cycle OFF/COVER/HOLD); commands: odh.toggle, odh.mode [off|cover|hold], odh.probe")
 schedule_tick(2500)
